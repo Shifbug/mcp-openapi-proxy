@@ -15,6 +15,17 @@ This bridge connects the two with zero code — point it at a spec, get a usable
 
 ---
 
+## Local unified Container APIs + Docker MCP deployment
+
+The managed deployment also offers a **four-tool interface** for the complete
+application OpenAPI catalog and upstream Docker MCP operations, without
+reimplementing the original Docker SDK/CLI tools. The pinned Docker source is
+tracked inside this repository under `third_party/docker-mcp`. The existing
+single-OpenAPI and multi-application modes remain available.
+
+See [unified deployment and rollback](docs/unified-container-docker-mcp.md)
+for the four tool names, backend lifecycle and version-management rules.
+
 ## The Problem
 
 You have a REST API with 50+ endpoints and an OpenAPI spec that documents every one of them. You want an AI agent (Claude Code, Codex, Gemini CLI) to call your API through MCP. The standard approach: write one MCP tool definition per endpoint — input schemas, handlers, auth wiring — thousands of lines of boilerplate that breaks every time the API changes.

@@ -67,3 +67,27 @@ so `git subtree` import is not used. To update: obtain and verify a new
 upstream revision, inspect its tracked-file diff (including deleted files),
 refresh the snapshot with `git archive`, update the pin, and run both upstream
 and Go tests. Keep bridge changes out of the upstream directory.
+
+## Verified local deployment — 2026-11-09 13:33 Asia/Taipei
+
+- Git repository: this monorepo, local HEAD contains the Go bridge and complete
+  Docker MCP source snapshot. Both original Git checkouts were left intact.
+- Tests: Go `go test ./...` and `go vet ./...` passed; upstream Docker MCP
+  `pytest -m 'not integration'`: **1390 passed, 1 skipped, 94 deselected**.
+- Old Docker MCP systemd owner: stopped and disabled to prevent it returning
+  on the next boot. Original Docker process and Tunnel are not running.
+- New owner: `tunnel-client-container-apis.service` active and enabled, with
+  one Go MCP child and one pinned Docker Python MCP child (no second Tunnel).
+- Dedicated Go binary: `bin/mcp-openapi-proxy`, preserving the system-wide
+  `/usr/local/bin/mcp-openapi-proxy` used by unrelated clients.
+- Startup: **4 tools / 10 apps / 1600 indexed OpenAPI endpoints / 165 Docker
+  operations**; `/healthz` and `/readyz` returned HTTP 200.
+- Existing `container_api_discover` succeeded after cutover. Current ChatGPT
+  tool snapshot has not refreshed to include the new `docker_api_*` tools;
+  user-facing Docker invocation is **not yet verified**, even though the new
+  backend registered its full catalog. Do not claim full client acceptance.
+- All service profile changes are backed by an inert pre-cutover copy at
+  `/root/.config/tunnel-client/container-apis.yaml.pre-unified-20261109`.
+- The old Docker app registration remains in ChatGPT but its old Runtime is
+  inactive; a client-side schema/connection refresh may be required.
+- No changes were made to any DKR container, image, media files, or Emby config.
