@@ -2,7 +2,7 @@
 
 This repository is the single source-management repository for the HTTP/OpenAPI
 container backend and the pinned upstream Docker MCP implementation under
-`third_party/docker-mcp` (Git subtree, not a separately configured production app).
+`third_party/docker-mcp` (versioned upstream source snapshot, not a separately configured production app).
 The original project of the Docker backend is `L337-org/docker-mcp` (MIT).
 
 ## ChatGPT tools
@@ -60,8 +60,10 @@ using an in-memory stub do not launch any Docker subprocess or tunnel.
 
 ## Upstream update
 
-Pin Docker MCP source as a Git subtree at `third_party/docker-mcp` to retain a
-literal single repository. Pull future upstream changes using `git subtree pull
---prefix=third_party/docker-mcp <upstream> <ref> --squash` and run Go tests and
-Docker MCP's upstream tests before any in-place service cutover. Do not patch
-upstream directly unless necessary; bridge logic belongs in `pkg/server`.
+Docker MCP is vendored as a complete tracked source snapshot at
+`third_party/docker-mcp` with a pinned upstream commit noted in its
+`UPSTREAM_PIN.md`. The current upstream checkout has shallow Git history,
+so `git subtree` import is not used. To update: obtain and verify a new
+upstream revision, inspect its tracked-file diff (including deleted files),
+refresh the snapshot with `git archive`, update the pin, and run both upstream
+and Go tests. Keep bridge changes out of the upstream directory.

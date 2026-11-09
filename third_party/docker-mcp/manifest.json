@@ -1,0 +1,70 @@
+{
+  "manifest_version": "0.4",
+  "name": "docker-mcp-server",
+  "display_name": "Docker MCP Server",
+  "version": "2.2.7",
+  "description": "Manage Docker through the Docker SDK for Python and the docker CLI: containers, images, networks, volumes, Compose, Swarm, Buildx, Scout, and OCI registries, exposed as MCP tools.",
+  "long_description": "Manage one or more Docker daemons through your AI agent - containers, images, networks, volumes, Compose, Swarm, Buildx, Scout, and OCI registries, exposed as MCP tools.\n\nIt gives you much more control and flexibility than calling the Docker CLI directly: each operation is exposed as its own typed tool, marked read-only or not, with destructive actions separately flagged. This means a client can auto-approve reads while always confirming anything destructive, and the whole server can also be switched into a read-only or no-destructive mode as a blanket safeguard. Output is bounded rather than left to grow unboundedly - capped with a truncated flag instead of silently overflowing the agent's context.\n\nDiscovery is automatic for your local socket with no configuration required. Or point it at additional remote daemons over TCP, TLS, or SSH (and mark any of them read-only to monitor without the risk of accidental changes). It also surfaces logs and stats as resources for triage. Read-only / no-destructive / disabled-domain switches let you register a restricted tool surface.\n\nDocumentation is built for the agent, not just the person configuring it: an MCP resource exposes the Docker SDK reference in-session (with a tool-callable fallback for clients that can't read resources), and a live tool-catalog resource reports exactly what's registered under the current configuration. Each tool's own description names its nearest siblings and when to prefer each, states preconditions and side effects in plain language, and is honest about when it can still fail - so an agent can pick the right tool on the first try among 150+ options, not guess.\n\nAnswer questions like: 'why did my local container crash?', 'is my production system under memory pressure?', 'what differences are there between my staging and production systems?'\n\nRuns entirely on your machine and sends no telemetry - see the Privacy Policy.",
+  "author": {
+    "name": "Gavin Lucas",
+    "url": "https://github.com/GavinLucas"
+  },
+  "homepage": "https://github.com/L337-org/docker-mcp",
+  "documentation": "https://github.com/L337-org/docker-mcp#readme",
+  "support": "https://github.com/L337-org/docker-mcp/issues",
+  "license": "MIT",
+  "icon": "assets/icon.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/L337-org/docker-mcp"
+  },
+  "keywords": ["docker", "containers", "compose", "swarm", "buildx", "scout", "devops", "mcp"],
+  "privacy_policies": ["https://github.com/L337-org/docker-mcp/blob/main/PRIVACY.md"],
+  "server": {
+    "type": "uv",
+    "entry_point": "mcpb_run.py",
+    "mcp_config": {
+      "command": "uv",
+      "args": ["run", "--directory", "${__dirname}", "mcpb_run.py"],
+      "env": {
+        "DOCKER_MCP_SERVER_HOSTS": "${user_config.docker_hosts}",
+        "DOCKER_MCP_SERVER_READONLY": "${user_config.read_only}",
+        "DOCKER_MCP_SERVER_NO_DESTRUCTIVE": "${user_config.no_destructive}",
+        "DOCKER_MCP_SERVER_DISABLE": "${user_config.disable_domains}"
+      }
+    }
+  },
+  "user_config": {
+    "docker_hosts": {
+      "type": "string",
+      "title": "Docker host(s)",
+      "description": "Docker daemon(s) to manage. Blank = your default Docker context / socket. One remote: ssh://user@host (recommended; auth via your SSH keys), tcp://host:2375 for a plaintext TCP daemon, or tcp://host:2376(tls=/path/to/certs) for a TLS daemon (the directory needs ca.pem, which verifies the daemon - a self-signed daemon works - plus cert.pem/key.pem only if it requires a client cert). Several: comma-separated name=endpoint pairs, e.g. local=auto, prod=ssh://ops@prod.example.com(ro) - append (ro) to make a host read-only, or (nd) to block only destructive calls (kills/removals/prunes) on it. When set, this replaces DOCKER_HOST.",
+      "required": false
+    },
+    "read_only": {
+      "type": "boolean",
+      "title": "Read-only mode",
+      "description": "Register only read-only tools - no create, modify, or delete.",
+      "default": false
+    },
+    "no_destructive": {
+      "type": "boolean",
+      "title": "Disable destructive tools",
+      "description": "Register everything except destructive tools (remove / prune / kill).",
+      "default": false
+    },
+    "disable_domains": {
+      "type": "string",
+      "title": "Disabled domains",
+      "description": "Comma-separated tool domains to drop, e.g. swarm,plugins,scout.",
+      "required": false
+    }
+  },
+  "compatibility": {
+    "platforms": ["darwin", "win32", "linux"],
+    "runtimes": {
+      "python": ">=3.14"
+    }
+  },
+  "tools_generated": true
+}
