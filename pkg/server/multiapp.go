@@ -89,24 +89,11 @@ func RunMultiApp(configPath string, extraHeaders map[string]string, maxBodyBytes
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	dockerCount := 0
-	toolCount := 2
-	if executable := strings.TrimSpace(os.Getenv("MCP_DOCKER_COMMAND")); executable != "" {
-		bridge, closeBridge, err := connectDockerBridge(ctx, executable)
-		if err != nil {
-			return err
-		}
-		defer closeBridge()
-		AddDockerBridgeTools(srv, bridge)
-		dockerCount = len(bridge.catalog)
-		toolCount = 4
-	}
-
 	endpointCount := 0
 	for _, app := range runtime.apps {
 		endpointCount += app.catalog.count()
 	}
-	fmt.Fprintf(os.Stderr, "mcp-openapi-proxy: registered %d tools for %d apps, %d indexed endpoints and %d Docker operations from %s\n", toolCount, len(runtime.apps), endpointCount, dockerCount, configPath)
+	fmt.Fprintf(os.Stderr, "mcp-openapi-proxy: registered 2 tools for %d apps and %d indexed endpoints from %s\n", len(runtime.apps), endpointCount, configPath)
 
 	if err := srv.Run(ctx, &mcp.StdioTransport{}); err != nil {
 		log.Printf("MCP server error: %v", err)

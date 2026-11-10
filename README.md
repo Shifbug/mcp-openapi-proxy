@@ -15,16 +15,18 @@ This bridge connects the two with zero code — point it at a spec, get a usable
 
 ---
 
-## Local unified Container APIs + Docker MCP deployment
+## Local Container APIs MCP deployment
 
-The managed deployment also offers a **four-tool interface** for the complete
-application OpenAPI catalog and upstream Docker MCP operations, without
-reimplementing the original Docker SDK/CLI tools. The pinned Docker source is
-tracked inside this repository under `third_party/docker-mcp`. The existing
-single-OpenAPI and multi-application modes remain available.
+The managed multi-application deployment exposes two tools:
+`container_api_discover` and `container_api_call`. It indexes application
+OpenAPI/Swagger specifications, keeps server-side authentication, and supports
+live-spec refresh with last-good fallback. Undocumented/new paths can also be
+called under a configured application's base URL using `method` and
+`request_path` when the specification is incomplete.
 
-See [unified deployment and rollback](docs/unified-container-docker-mcp.md)
-for the four tool names, backend lifecycle and version-management rules.
+Docker Engine and CLI management is a **separate MCP** and is not started
+or maintained by this OpenAPI proxy repository. See
+[Container APIs deployment and upgrade policy](docs/container-apis.md).
 
 ## The Problem
 

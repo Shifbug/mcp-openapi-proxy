@@ -65,11 +65,11 @@ Go CLI that converts OpenAPI 3.x specs into a lightweight MCP stdio navigator/ex
 
 ## Application Upgrades and API Catalog Compatibility
 
-- Before updating this MCP, the Docker MCP backend, or **any application connected to Container APIs MCP**, read `docs/unified-container-docker-mcp.md`, section "API upgrade resilience". Do not rely on this chat's memory, an old snapshot, or hardcoded endpoint counts.
-- Preserve the four-tool contract: `container_api_discover`, `container_api_call`, `docker_api_discover`, `docker_api_call`. No hardcoded endpoint allowlists or silently excluded new APIs. Keep full pagination, operation descriptions, and existing per-app auth behavior.
+- Before updating this MCP or **any application connected to Container APIs MCP**, read `docs/container-apis.md`, section "API upgrade resilience". Do not rely on this chat's memory, an old snapshot, or hardcoded endpoint counts.
+- Preserve the two-tool contract: `container_api_discover`, `container_api_call`. No hardcoded endpoint allowlists or silently excluded new APIs. Keep full pagination, operation descriptions, and existing per-app auth behavior.
 - For each connected application's upgrade, identify whether its OpenAPI/Swagger source is live or a stored snapshot. Refresh the live catalog after upgrading; compare the **set of method + path + operation** identifiers before/after, not only totals. If no live spec is published, label completeness **unverified** and test newly documented endpoints via generic `method` + `request_path` when available.
-- Verify representative non-destructive read calls and the four MCP tool schemas. A successful HTTP health check, service restart, or unchanged endpoint count alone does **not** pass API compatibility verification.
-- Keep API compatibility checks in the upgrade acceptance evidence; if unavailable, explicitly report what was not verified. Do not rewrite the original upstream MCP command catalog or disable the generic fallback just because one app's published spec lags its version.
+- Verify representative non-destructive read calls and the two MCP tool schemas. A successful HTTP health check, service restart, or unchanged endpoint count alone does **not** pass API compatibility verification.
+- Keep API compatibility checks in the upgrade acceptance evidence; if unavailable, explicitly report what was not verified. Do not disable the generic raw-path fallback just because one app's published spec lags its version.
 - For cross-repository application upgrades, this AGENTS.md is **not automatically loaded**. The coordinating upgrade agent must explicitly include these requirements in its task instructions or read the common upgrade entrypoint before work begins.
 
 ## Gotchas

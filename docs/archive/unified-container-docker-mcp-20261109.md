@@ -1,3 +1,5 @@
+> Historical record only (2026-11-09 unified runtime). Superseded by docs/container-apis.md and the 2026-11-10 split; DO NOT use as a current deployment runbook.
+
 # Unified Container APIs + Docker MCP
 
 This repository is the single source-management repository for the HTTP/OpenAPI
