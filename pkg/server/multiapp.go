@@ -11,7 +11,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -35,7 +34,6 @@ type AppsConfig struct {
 type AppDefinition struct {
 	Spec               string                         `json:"spec"`
 	LiveSpecURL        string                         `json:"live_spec_url,omitempty"`
-	SpecRefreshSeconds int                            `json:"spec_refresh_seconds,omitempty"`
 	BaseURL            string                         `json:"base_url,omitempty"`
 	BaseURLEnv         string                         `json:"base_url_env,omitempty"`
 	SkipSpecValidation bool                           `json:"skip_spec_validation,omitempty"`
@@ -54,19 +52,18 @@ type AppCredentialEnvRef struct {
 }
 
 type appRuntime struct {
-	name            string
-	catalog         *endpointCatalog
-	specSource      string
-	liveSpecURL     string
-	refreshAfter    time.Time
-	refreshEvery    time.Duration
-	refreshMu       sync.Mutex
-	catalogMu       sync.RWMutex
-	defaultSecurity []spec.SecurityRequirement
-	liveActive      bool
-	cfg             Config
-	httpClient      *client.Client
-	authResolver    *auth.Resolver
+	name             string
+	catalog          *endpointCatalog
+	specSource       string
+	liveSpecURL      string
+	refreshMu        sync.Mutex
+	catalogMu        sync.RWMutex
+	defaultSecurity  []spec.SecurityRequirement
+	liveActive       bool
+	refreshAttempted bool
+	cfg              Config
+	httpClient       *client.Client
+	authResolver     *auth.Resolver
 }
 
 type multiAppRuntime struct {
@@ -172,16 +169,11 @@ func loadMultiAppRuntime(configPath string, extraHeaders map[string]string, maxB
 			AuthProfile:        name,
 			SkipSpecValidation: def.SkipSpecValidation,
 		}
-		refreshEvery := 10 * time.Minute
-		if def.SpecRefreshSeconds > 0 {
-			refreshEvery = time.Duration(def.SpecRefreshSeconds) * time.Second
-		}
 		app := &appRuntime{
 			name:         name,
 			catalog:      newEndpointCatalog(endpoints, name, def.ExcludeDeprecated),
 			specSource:   specSource,
 			liveSpecURL:  strings.TrimSpace(def.LiveSpecURL),
-			refreshEvery: refreshEvery,
 			cfg:          appCfg,
 			httpClient:   client.New(extraHeaders, maxBodyBytes),
 			authResolver: auth.NewResolverWithCredentialEnv(name, credentialRefs),
@@ -206,7 +198,7 @@ func GenerateMultiAppTools(srv *mcp.Server, runtime *multiAppRuntime) {
 func buildMultiDiscoverTool() *mcp.Tool {
 	return &mcp.Tool{
 		Name:        multiDiscoverToolName,
-		Description: "List every endpoint in configured app OpenAPI catalogs, with pagination and full contracts. Apps configured with live_spec_url automatically refresh on discovery; refresh=true forces refresh. Report spec source/freshness. Unknown/new API paths can be invoked through container_api_call using method+request_path.",
+		Description: "List every endpoint in configured app OpenAPI catalogs, with pagination and full contracts. Catalogs remain static during normal use; refresh=true explicitly reloads the configured live spec or local snapshot after an application upgrade. Report spec source/freshness. Unknown/new API paths can be invoked through container_api_call using method+request_path.",
 		InputSchema: buildMultiDiscoverInputSchema(),
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}
@@ -308,7 +300,10 @@ func buildMultiDiscoverHandler(runtime *multiAppRuntime) mcp.ToolHandler {
 		if !ok {
 			return errorResult("unknown_app", fmt.Sprintf("app %q is not configured", appName), nil), nil
 		}
-		refreshError := app.refreshCatalog(refresh != nil && *refresh)
+		refreshError := ""
+		if refresh != nil && *refresh {
+			refreshError = app.refreshCatalog(true)
+		}
 		catalog := app.snapshot()
 		if operation != "" {
 			entry, ok := catalog.byToolName[operation]
@@ -395,7 +390,6 @@ func buildMultiCallHandler(runtime *multiAppRuntime) mcp.ToolHandler {
 		if operation == "" {
 			return errorResult("invalid_arguments", "operation or method+request_path is required", nil), nil
 		}
-		_ = app.refreshCatalog(false)
 		entry, ok := app.snapshot().byToolName[operation]
 		if !ok {
 			return errorResult("unknown_operation", fmt.Sprintf("operation %q is not documented for app %q; use method+request_path to call a new/undocumented endpoint", operation, appName), nil), nil

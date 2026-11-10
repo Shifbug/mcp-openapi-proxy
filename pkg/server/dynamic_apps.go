@@ -7,7 +7,6 @@ import (
 	"net/url"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/rendis/mcp-openapi-proxy/pkg/spec"
@@ -44,7 +43,7 @@ func (app *appRuntime) snapshot() *endpointCatalog {
 func (app *appRuntime) sourceKind() string {
 	app.catalogMu.RLock()
 	defer app.catalogMu.RUnlock()
-	if app.liveSpecURL == "" {
+	if app.liveSpecURL == "" || !app.refreshAttempted {
 		return "local_snapshot"
 	}
 	if !app.liveActive {
@@ -56,15 +55,16 @@ func (app *appRuntime) sourceKind() string {
 // Refresh only from a configured live specification. The full previous catalog
 // remains usable if a service is down or publishes invalid/empty metadata.
 func (app *appRuntime) refreshCatalog(force bool) string {
-	if app.specSource == "" && app.liveSpecURL == "" {
+	// Normal discovery and calls use the versioned static snapshot. A
+	// refresh is only performed by an explicit upgrade-audit request.
+	if !force || (app.specSource == "" && app.liveSpecURL == "") {
 		return ""
 	}
 	app.refreshMu.Lock()
 	defer app.refreshMu.Unlock()
-	if !force && time.Now().Before(app.refreshAfter) {
-		return ""
-	}
-	app.refreshAfter = time.Now().Add(app.refreshEvery)
+	app.catalogMu.Lock()
+	app.refreshAttempted = true
+	app.catalogMu.Unlock()
 	source := app.specSource
 	if app.liveSpecURL != "" {
 		source = app.liveSpecURL

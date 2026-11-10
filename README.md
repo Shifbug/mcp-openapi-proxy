@@ -20,7 +20,7 @@ This bridge connects the two with zero code — point it at a spec, get a usable
 The managed multi-application deployment exposes two tools:
 `container_api_discover` and `container_api_call`. It indexes application
 OpenAPI/Swagger specifications, keeps server-side authentication, and supports
-live-spec refresh with last-good fallback. Undocumented/new paths can also be
+upgrade-triggered manual spec refresh with last-good fallback. Undocumented/new paths can also be
 called under a configured application's base URL using `method` and
 `request_path` when the specification is incomplete.
 

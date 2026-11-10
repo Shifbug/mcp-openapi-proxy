@@ -16,37 +16,89 @@ start, require, or supervise a Docker MCP process. The existing
 - Do not expose Docker Engine management, shell, or host access through this
   MCP. Docker receives its own independently selected MCP upstream.
 
-## API upgrade resilience
+## API upgrade resilience — static by default
 
-**Prefer live OpenAPI where a working first-party specification is available,
-with static snapshot fallback.** A dynamic catalog is not the same as
-generating undocumented endpoints automatically.
+**Use a version-controlled static API catalog at runtime. No background refresh
+and no implicit live-fetch during discovery or calls.** Application upgrades
+must be followed by an API compatibility audit, then deliberate snapshot
+promotion and an explicit MCP restart for the final persisted catalog.
 
-1. At start, index the configured local OpenAPI/Swagger snapshot.
-2. If a verified `live_spec_url` exists, refresh its catalog on discovery
-   using the configured TTL (default 600 s), or explicitly with
-   `container_api_discover(app=..., refresh=true)`. Do not fetch on every call.
-3. Swap the active catalog only after a complete, valid spec loads. On failure,
-   retain the last-known-good catalog. Distinguish `live_openapi`,
-   `local_snapshot`, and `local_snapshot_fallback` in responses.
-4. After upgrading an application, explicitly refresh and compare
-   **method + path + operation** identity sets, not only endpoint totals.
-   Verify representative read-only calls and authentication.
-5. If no trustworthy live spec exists, keep a versioned local snapshot, mark
-   completeness **unverified after an upgrade**, and use verified
-   `method`+`request_path` calls for newly documented endpoints. Refresh
-   the saved snapshot from first-party docs/source when available; do not
-   hallucinate API endpoints or silently overwrite the baseline.
-6. For a raw endpoint call, the method and path are anchored to the app's
-   configured base URL and use its existing server-side auth references.
-   Respect the ordinary approval boundary for writes and destructive calls.
+1. Use configured local OpenAPI/Swagger snapshots when the MCP starts.
+   `container_api_discover` and `container_api_call` never fetch upstream
+   specifications during normal operation, even if `live_spec_url` is set.
+2. During an authorized application upgrade only, capture application version,
+   image reference and digest, current OpenAPI snapshot, and the deployment
+   configuration. Keep an inert rollback copy and review release notes first.
+3. After upgrading, collect the new OpenAPI/Swagger document from a verified
+   first-party URL/source **when available**; compare method, path, operation,
+   parameters, request bodies, response shapes, authentication, deprecations
+   and removals. Do not infer that equal endpoint counts means compatibility.
+4. Explicit `container_api_discover(app=..., refresh=true)` reloads a configured
+   live spec (or local spec) into **current MCP memory** for a deliberate
+   post-upgrade check. This is not a Git snapshot and does not survive restart.
+   Validate the candidate before promoting it to the maintained static file.
+5. After validation, replace the static snapshot in its authoritative
+   local-only Git directory at
+   `/root/.config/mcp-openapi-proxy/container-apis/specs/`. Commit only
+   the verified snapshot and an application-version compatibility note to the
+   **local** `/root/.config/mcp-openapi-proxy/container-apis/.git`; no remote
+   is configured, and `apps.json`/backups/credentials are excluded. Restart
+   the single Container APIs MCP owner once using
+   stop -> replace -> start -> verify. Never launch parallel MCP processes
+   as a test.
+6. On fetch or schema failure, keep the last-known-good catalog and explicitly
+   mark the upgrade's API coverage as **unverified**. Preserve service-side
+   credentials and continue permitting known safe endpoints. For a documented
+   but not yet indexed new endpoint, `method`+`request_path` can be used
+   under the configured app base URL; it cannot discover unseen endpoints.
+7. If the application has no usable official spec, inspect first-party API
+   documentation or source at upgrade time. Maintain a versioned local
+   snapshot and do not claim to enumerate undocumented endpoints.
 
-As verified on 2026-11-10 in ChatGPT, 11 apps are indexed:
+As checked in ChatGPT on 2026-11-10, 11 apps are configured:
 `alist`, `bazarr`, `emby`, `jellyfin`, `jellyseerr`, `prowlarr`,
 `qbittorrent`, `radarr`, `sonarr`, `stash`, `whisparr`.
-Only `bazarr` currently has a verified live Swagger source
-(`/api/swagger.json`); the other ten use local snapshots. A forced Bazarr
-refresh returned `source=live_openapi` and no refresh error.
+`bazarr` has a verified official live Swagger source at `/api/swagger.json`
+for **manual post-upgrade audit only**. The other ten use static snapshots,
+which may not be complete after a new app version.
+
+## Unified container-upgrade policy (decision status)
+
+The desired design is **one authoritative updater**, one documented
+preflight / postflight audit, and no overlapping container auto-updaters.
+
+- The legacy `containrrr/watchtower` upstream was archived in December 2025
+  and is not selected for new production use.
+- Installed DKR Dozzle is `v10.7.3`, with actions disabled and a
+  socket mount marked `:ro` (which does **not** restrict the Docker Engine
+  API to reads); latest Dozzle 11.x supports on-demand and scheduled
+  image updates, but would require enabling container mutation authority.
+  Dozzle's separate MCP interface is **read-only** and cannot execute full
+  Docker CLI. No Dozzle upgrade or permissions change is authorized by this
+  document.
+- Existing Dockge manages the Compose source-of-truth at `/opt/stacks`.
+  Continue using the existing managed Compose workflow for intentional
+  upgrades **until** one updater is approved and verified. No competing
+  Watchtower/Dozzle scheduled updates. Some standalone containers are not
+  Dockge-managed; track exceptions rather than silently replacing their
+  deployment mechanism.
+- Dozzle's image startup/health rollback does **not** validate application API
+  compatibility or reverse database migrations. The post-upgrade API check
+  above is required regardless of update tool.
+- Before enabling Dozzle Actions / scheduled updates: assess the current
+  browser/UI exposure, authentication, Docker socket authority, target image
+  tags and Compose configuration ownership. Obtain explicit approval for
+  any change to that security boundary; do not enable auto-update while the
+  API audit step can be bypassed.
+- An application's update is **not complete** until image/version,
+  health checks, representative API calls, OpenAPI diff and rollback state
+  have been recorded. A container merely reaching 'running' is insufficient.
+
+Official primary references (verified 2026-11-10):
+`https://github.com/containrrr/watchtower`,
+`https://dozzle.dev/guide/updates`,
+`https://dozzle.dev/guide/mcp`, and
+`https://github.com/louislam/dockge`.
 
 ## Split cutover and rollback
 

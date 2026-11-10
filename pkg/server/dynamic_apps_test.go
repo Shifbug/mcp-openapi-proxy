@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/rendis/mcp-openapi-proxy/pkg/auth"
@@ -56,7 +55,7 @@ func TestDynamicContainerAPIsLiveRefreshAndRawCalls(t *testing.T) {
 	cfg := Config{BaseURL: server.URL, AllowInsecureHTTP: true}
 	app := &appRuntime{name: "test", cfg: cfg, httpClient: client.New(nil, 1<<20),
 		authResolver:    auth.NewResolverWithCredentialEnv("test", defs),
-		defaultSecurity: reqs, liveSpecURL: server.URL + "/swagger.json", refreshEvery: time.Minute,
+		defaultSecurity: reqs, liveSpecURL: server.URL + "/swagger.json",
 		catalog: newEndpointCatalog([]spec.Endpoint{{Path: "/v1/old", Method: "GET", SecurityRequirements: reqs}}, "test", false),
 	}
 	srv := mcp.NewServer(&mcp.Implementation{Name: "test"}, nil)
@@ -66,18 +65,24 @@ func TestDynamicContainerAPIsLiveRefreshAndRawCalls(t *testing.T) {
 		t.Fatal("MCP tool count changed")
 	}
 	first := envelopeFromResult(t, callToolViaSession(t, session, multiDiscoverToolName, map[string]any{"app": "test"}))
-	if first["source"] != "live_openapi" {
-		t.Fatalf("expected live refresh: %#v", first)
+	if first["source"] != "local_snapshot" {
+		t.Fatalf("expected static baseline before explicit refresh: %#v", first)
 	}
 	if len(first["items"].([]any)) != 1 {
 		t.Fatal("initial catalog count mismatch")
 	}
+	// Discovery and ordinary calls must not contact the live spec source,
+	// even when the application's published version has changed.
 	mu.Lock()
 	version = 2
 	mu.Unlock()
+	unchanged := envelopeFromResult(t, callToolViaSession(t, session, multiDiscoverToolName, map[string]any{"app": "test"}))
+	if unchanged["source"] != "local_snapshot" || len(unchanged["items"].([]any)) != 1 {
+		t.Fatalf("implicit live refresh changed the static catalog: %#v", unchanged)
+	}
 	refreshed := envelopeFromResult(t, callToolViaSession(t, session, multiDiscoverToolName, map[string]any{"app": "test", "refresh": true}))
-	if len(refreshed["items"].([]any)) != 2 {
-		t.Fatalf("new live operation not listed: %#v", refreshed)
+	if len(refreshed["items"].([]any)) != 2 || refreshed["source"] != "live_openapi" {
+		t.Fatalf("manual live refresh did not expose candidate: %#v", refreshed)
 	}
 	raw := callToolViaSession(t, session, multiCallToolName, map[string]any{
 		"app": "test", "method": "POST", "request_path": "/v1/new",
@@ -134,7 +139,7 @@ func TestRawPathValidationAndLocalSnapshotRefresh(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	app := &appRuntime{name: "test", specSource: file, catalog: newEndpointCatalog(endpoints, "test", false), refreshEvery: time.Minute}
+	app := &appRuntime{name: "test", specSource: file, catalog: newEndpointCatalog(endpoints, "test", false)}
 	if app.snapshot().count() != 1 {
 		t.Fatal("wrong initial count")
 	}
