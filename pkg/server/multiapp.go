@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -32,6 +34,8 @@ type AppsConfig struct {
 // secret values. Credential fields are environment-variable references only.
 type AppDefinition struct {
 	Spec               string                         `json:"spec"`
+	LiveSpecURL        string                         `json:"live_spec_url,omitempty"`
+	SpecRefreshSeconds int                            `json:"spec_refresh_seconds,omitempty"`
 	BaseURL            string                         `json:"base_url,omitempty"`
 	BaseURLEnv         string                         `json:"base_url_env,omitempty"`
 	SkipSpecValidation bool                           `json:"skip_spec_validation,omitempty"`
@@ -50,11 +54,19 @@ type AppCredentialEnvRef struct {
 }
 
 type appRuntime struct {
-	name         string
-	catalog      *endpointCatalog
-	cfg          Config
-	httpClient   *client.Client
-	authResolver *auth.Resolver
+	name            string
+	catalog         *endpointCatalog
+	specSource      string
+	liveSpecURL     string
+	refreshAfter    time.Time
+	refreshEvery    time.Duration
+	refreshMu       sync.Mutex
+	catalogMu       sync.RWMutex
+	defaultSecurity []spec.SecurityRequirement
+	liveActive      bool
+	cfg             Config
+	httpClient      *client.Client
+	authResolver    *auth.Resolver
 }
 
 type multiAppRuntime struct {
@@ -173,13 +185,22 @@ func loadMultiAppRuntime(configPath string, extraHeaders map[string]string, maxB
 			AuthProfile:        name,
 			SkipSpecValidation: def.SkipSpecValidation,
 		}
-		runtime.apps[name] = &appRuntime{
+		refreshEvery := 10 * time.Minute
+		if def.SpecRefreshSeconds > 0 {
+			refreshEvery = time.Duration(def.SpecRefreshSeconds) * time.Second
+		}
+		app := &appRuntime{
 			name:         name,
 			catalog:      newEndpointCatalog(endpoints, name, def.ExcludeDeprecated),
+			specSource:   specSource,
+			liveSpecURL:  strings.TrimSpace(def.LiveSpecURL),
+			refreshEvery: refreshEvery,
 			cfg:          appCfg,
 			httpClient:   client.New(extraHeaders, maxBodyBytes),
 			authResolver: auth.NewResolverWithCredentialEnv(name, credentialRefs),
 		}
+		app.defaultSecurity = selectDefaultSecurity(endpoints)
+		runtime.apps[name] = app
 	}
 	return runtime, nil
 }
@@ -198,7 +219,7 @@ func GenerateMultiAppTools(srv *mcp.Server, runtime *multiAppRuntime) {
 func buildMultiDiscoverTool() *mcp.Tool {
 	return &mcp.Tool{
 		Name:        multiDiscoverToolName,
-		Description: "Discover configured container APIs, search endpoints, or describe one endpoint contract.",
+		Description: "List every endpoint in configured app OpenAPI catalogs, with pagination and full contracts. Apps configured with live_spec_url automatically refresh on discovery; refresh=true forces refresh. Report spec source/freshness. Unknown/new API paths can be invoked through container_api_call using method+request_path.",
 		InputSchema: buildMultiDiscoverInputSchema(),
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}
@@ -207,7 +228,7 @@ func buildMultiDiscoverTool() *mcp.Tool {
 func buildMultiCallTool() *mcp.Tool {
 	return &mcp.Tool{
 		Name:        multiCallToolName,
-		Description: "Execute one endpoint against a selected container API using server-side credentials.",
+		Description: "Execute a documented operation OR any new/undocumented HTTP endpoint by method+request_path under the configured app base URL, using existing per-app credentials. No endpoint allowlist; query, headers, cookies, content_type and body supported.",
 		InputSchema: buildMultiCallInputSchema(),
 	}
 }
@@ -227,6 +248,7 @@ func buildMultiDiscoverInputSchema() *jsonschema.Schema {
 			"deprecated":  map[string]any{"type": "boolean"},
 			"cursor":      map[string]any{"type": "string"},
 			"limit":       map[string]any{"type": "integer", "minimum": 1, "maximum": maxEndpointListLimit},
+			"refresh":     map[string]any{"type": "boolean"},
 		},
 		"additionalProperties": false,
 	})
@@ -236,14 +258,17 @@ func buildMultiCallInputSchema() *jsonschema.Schema {
 	return mapToJSONSchema(map[string]any{
 		"type": "object",
 		"properties": map[string]any{
-			"app":       map[string]any{"type": "string"},
-			"operation": map[string]any{"type": "string"},
-			"toolName":  map[string]any{"type": "string"},
-			"path":      genericArgumentSectionSchema(),
-			"query":     genericArgumentSectionSchema(),
-			"headers":   genericArgumentSectionSchema(),
-			"cookies":   genericArgumentSectionSchema(),
-			"body":      genericArgumentSectionSchema(),
+			"app":          map[string]any{"type": "string"},
+			"operation":    map[string]any{"type": "string"},
+			"toolName":     map[string]any{"type": "string"},
+			"method":       map[string]any{"type": "string"},
+			"request_path": map[string]any{"type": "string"},
+			"content_type": map[string]any{"type": "string"},
+			"path":         genericArgumentSectionSchema(),
+			"query":        genericArgumentSectionSchema(),
+			"headers":      genericArgumentSectionSchema(),
+			"cookies":      genericArgumentSectionSchema(),
+			"body":         genericArgumentSectionSchema(),
 		},
 		"required":             []string{"app"},
 		"additionalProperties": false,
@@ -264,7 +289,14 @@ func buildMultiDiscoverHandler(runtime *multiAppRuntime) mcp.ToolHandler {
 		if err != nil {
 			return errorResult("invalid_arguments", err.Error(), nil), nil
 		}
+		refresh, err := optionalBoolArg(args, "refresh")
+		if err != nil {
+			return errorResult("invalid_arguments", err.Error(), nil), nil
+		}
 		if appName == "" {
+			if refresh != nil && *refresh {
+				return errorResult("invalid_arguments", "app is required to force refresh", nil), nil
+			}
 			if operation != "" {
 				return errorResult("invalid_arguments", "app is required when operation is provided", nil), nil
 			}
@@ -276,8 +308,10 @@ func buildMultiDiscoverHandler(runtime *multiAppRuntime) mcp.ToolHandler {
 			items := make([]any, 0, len(names))
 			for _, name := range names {
 				items = append(items, map[string]any{
-					"app":           name,
-					"endpointCount": runtime.apps[name].catalog.count(),
+					"app":                       name,
+					"endpointCount":             runtime.apps[name].snapshot().count(),
+					"source":                    runtime.apps[name].sourceKind(),
+					"supportsUndocumentedPaths": true,
 				})
 			}
 			return toolResult(map[string]any{"apps": items}, false), nil
@@ -287,13 +321,16 @@ func buildMultiDiscoverHandler(runtime *multiAppRuntime) mcp.ToolHandler {
 		if !ok {
 			return errorResult("unknown_app", fmt.Sprintf("app %q is not configured", appName), nil), nil
 		}
+		refreshError := app.refreshCatalog(refresh != nil && *refresh)
+		catalog := app.snapshot()
 		if operation != "" {
-			entry, ok := app.catalog.byToolName[operation]
+			entry, ok := catalog.byToolName[operation]
 			if !ok {
 				return errorResult("unknown_operation", fmt.Sprintf("operation %q is not indexed for app %q", operation, appName), nil), nil
 			}
 			payload := describeEndpointPayload(entry, app.cfg)
 			payload["app"] = appName
+			payload["source"] = app.sourceKind()
 			return toolResult(payload, false), nil
 		}
 
@@ -301,7 +338,7 @@ func buildMultiDiscoverHandler(runtime *multiAppRuntime) mcp.ToolHandler {
 		if err != nil {
 			return errorResult("invalid_arguments", err.Error(), nil), nil
 		}
-		filtered := filterEndpointEntries(app.catalog.entries, filter)
+		filtered := filterEndpointEntries(catalog.entries, filter)
 		start, err := decodeListCursor(filter.Cursor)
 		if err != nil {
 			return errorResult("invalid_cursor", err.Error(), nil), nil
@@ -330,9 +367,12 @@ func buildMultiDiscoverHandler(runtime *multiAppRuntime) mcp.ToolHandler {
 			})
 		}
 		return toolResult(map[string]any{
-			"app":        appName,
-			"items":      items,
-			"nextCursor": nextCursor,
+			"app":                       appName,
+			"items":                     items,
+			"nextCursor":                nextCursor,
+			"source":                    app.sourceKind(),
+			"refreshError":              refreshError,
+			"supportsUndocumentedPaths": true,
 		}, false), nil
 	}
 }
@@ -351,16 +391,27 @@ func buildMultiCallHandler(runtime *multiAppRuntime) mcp.ToolHandler {
 		if err != nil {
 			return errorResult("invalid_arguments", err.Error(), nil), nil
 		}
-		if operation == "" {
-			return errorResult("invalid_arguments", "operation is required", nil), nil
-		}
 		app, ok := runtime.apps[appName]
 		if !ok {
 			return errorResult("unknown_app", fmt.Sprintf("app %q is not configured", appName), nil), nil
 		}
-		entry, ok := app.catalog.byToolName[operation]
+		path, err := optionalStringArg(args, "request_path")
+		if err != nil {
+			return errorResult("invalid_arguments", err.Error(), nil), nil
+		}
+		if path != "" {
+			if operation != "" {
+				return errorResult("invalid_arguments", "use either operation or method+request_path", nil), nil
+			}
+			return app.callRawPath(ctx, path, args)
+		}
+		if operation == "" {
+			return errorResult("invalid_arguments", "operation or method+request_path is required", nil), nil
+		}
+		_ = app.refreshCatalog(false)
+		entry, ok := app.snapshot().byToolName[operation]
 		if !ok {
-			return errorResult("unknown_operation", fmt.Sprintf("operation %q is not indexed for app %q", operation, appName), nil), nil
+			return errorResult("unknown_operation", fmt.Sprintf("operation %q is not documented for app %q; use method+request_path to call a new/undocumented endpoint", operation, appName), nil), nil
 		}
 		return callEndpointArgs(ctx, entry.Endpoint, app.httpClient, app.authResolver, app.cfg, args)
 	}

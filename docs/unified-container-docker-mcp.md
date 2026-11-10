@@ -91,3 +91,37 @@ and Go tests. Keep bridge changes out of the upstream directory.
 - The old Docker app registration remains in ChatGPT but its old Runtime is
   inactive; a client-side schema/connection refresh may be required.
 - No changes were made to any DKR container, image, media files, or Emby config.
+
+## API upgrade resilience (2026-11-09)
+
+The Container APIs backend keeps its same two MCP tools, without a fixed
+allowlist of application operations. For every registered application:
+
+- `container_api_discover(app=...)` enumerates the complete currently indexed
+  OpenAPI catalog (paginated at up to 200 operations per response), with
+  `source` and `refreshError` explicitly reporting freshness and failures.
+- A configured `live_spec_url` is fetched on demand at a 10-minute default
+  TTL. `refresh=true` forces a new fetch; an unsuccessful refresh preserves
+  the last known working catalog. Local spec files are also reloaded after
+  TTL or explicitly with `refresh=true`.
+- `container_api_call(app=..., operation=...)` keeps typed calls as before.
+  New or undocumented endpoints can use `method` + `request_path` instead of
+  operation name, with `path`, `query`, `headers`, `cookies`, `content_type`,
+  and `body`. The existing application's auth references are reused; no
+  method or endpoint allowlist is introduced. The target remains anchored to
+  the configured app base URL so credentials cannot be redirected to another
+  host by passing a full URL.
+- A local static snapshot does **not** prove completeness after an application
+  upgrade. When the upstream does not publish an accessible OpenAPI document,
+  the catalog remains explicitly labeled `local_snapshot`; the generic
+  request mode still permits new API paths. No system can enumerate endpoints
+  that a service does not expose through documentation or introspection.
+
+`bazarr` is configured with its verified live Swagger 2 document at
+`/api/swagger.json` (automatically converted by the existing parser). The
+other nine apps retain their stored specs until a real live source is verified.
+The parser explicitly bypasses kin-openapi's process-global URI file cache so
+updates to local spec files are actually visible to the long-running daemon.
+
+Tests cover live schema changes, local file changes, full query/body/auth
+forwarding for new endpoints, and failure fallback without a catalog wipe.

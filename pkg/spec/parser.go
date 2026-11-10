@@ -41,6 +41,10 @@ func LoadSpec(source string, validate bool) ([]Endpoint, *openapi3.T, error) {
 
 	loader := openapi3.NewLoader()
 	loader.IsExternalRefsAllowed = true
+	// kin-openapi's process-global DefaultReadFromURI caches absolute paths.
+	// A long-running MCP must bypass that cache when reloading changed local
+	// specifications; retain local/relative $ref support and bounded HTTP refs.
+	loader.ReadFromURIFunc = openapi3.ReadFromURIs(openapi3.ReadFromFile, httpReadFromURI)
 
 	var (
 		doc *openapi3.T
