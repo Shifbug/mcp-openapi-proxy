@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -26,7 +27,37 @@ const (
 
 // AppsConfig is the on-disk configuration for multi-app mode.
 type AppsConfig struct {
-	Apps map[string]AppDefinition `json:"apps"`
+	Apps       map[string]AppDefinition       `json:"apps"`
+	ToolGroups map[string]ToolGroupDefinition `json:"tool_groups,omitempty"`
+}
+
+// ToolGroupDefinition binds two service-specific tools to a subset of one app.
+type ToolGroupDefinition struct {
+	App          string   `json:"app"`
+	PathPrefixes []string `json:"path_prefixes,omitempty"`
+	ExactPaths   []string `json:"exact_paths,omitempty"`
+}
+
+type toolGroup struct {
+	name         string
+	app          string
+	pathPrefixes []string
+	exactPaths   map[string]bool
+}
+
+func (g *toolGroup) allows(path string) bool {
+	if g == nil {
+		return true
+	}
+	if g.exactPaths[path] {
+		return true
+	}
+	for _, prefix := range g.pathPrefixes {
+		if strings.HasPrefix(path, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // AppDefinition describes one OpenAPI-backed application without containing
@@ -67,7 +98,8 @@ type appRuntime struct {
 }
 
 type multiAppRuntime struct {
-	apps map[string]*appRuntime
+	apps       map[string]*appRuntime
+	toolGroups map[string]*toolGroup
 }
 
 // RunMultiApp loads multiple OpenAPI specs and exposes a fixed two-tool MCP
@@ -90,7 +122,11 @@ func RunMultiApp(configPath string, extraHeaders map[string]string, maxBodyBytes
 	for _, app := range runtime.apps {
 		endpointCount += app.catalog.count()
 	}
-	fmt.Fprintf(os.Stderr, "mcp-openapi-proxy: registered 2 tools for %d apps and %d indexed endpoints from %s\n", len(runtime.apps), endpointCount, configPath)
+	toolCount := 2
+	if len(runtime.toolGroups) > 0 {
+		toolCount = 2 * len(runtime.toolGroups)
+	}
+	fmt.Fprintf(os.Stderr, "mcp-openapi-proxy: registered %d tools for %d apps and %d indexed endpoints from %s\n", toolCount, len(runtime.apps), endpointCount, configPath)
 
 	if err := srv.Run(ctx, &mcp.StdioTransport{}); err != nil {
 		log.Printf("MCP server error: %v", err)
@@ -181,6 +217,34 @@ func loadMultiAppRuntime(configPath string, extraHeaders map[string]string, maxB
 		app.defaultSecurity = selectDefaultSecurity(endpoints)
 		runtime.apps[name] = app
 	}
+	for name, def := range cfg.ToolGroups {
+		if !regexp.MustCompile(`^[a-z][a-z0-9_]*$`).MatchString(name) {
+			return nil, fmt.Errorf("invalid tool group name %q", name)
+		}
+		if _, ok := runtime.apps[def.App]; !ok {
+			return nil, fmt.Errorf("tool group %q: unknown app %q", name, def.App)
+		}
+		if len(def.PathPrefixes)+len(def.ExactPaths) == 0 {
+			return nil, fmt.Errorf("tool group %q requires at least one path selector", name)
+		}
+		g := &toolGroup{name: name, app: def.App, exactPaths: make(map[string]bool)}
+		for _, prefix := range def.PathPrefixes {
+			if err := validateRawPath(prefix); err != nil || !strings.HasSuffix(prefix, "/") {
+				return nil, fmt.Errorf("tool group %q: invalid path prefix %q", name, prefix)
+			}
+			g.pathPrefixes = append(g.pathPrefixes, prefix)
+		}
+		for _, path := range def.ExactPaths {
+			if err := validateRawPath(path); err != nil {
+				return nil, fmt.Errorf("tool group %q: invalid exact path %q: %w", name, path, err)
+			}
+			g.exactPaths[path] = true
+		}
+		if runtime.toolGroups == nil {
+			runtime.toolGroups = make(map[string]*toolGroup)
+		}
+		runtime.toolGroups[name] = g
+	}
 	return runtime, nil
 }
 
@@ -191,6 +255,27 @@ func isRemoteSpecSource(source string) bool {
 
 // GenerateMultiAppTools registers exactly two tools regardless of app count.
 func GenerateMultiAppTools(srv *mcp.Server, runtime *multiAppRuntime) {
+	if len(runtime.toolGroups) > 0 {
+		names := make([]string, 0, len(runtime.toolGroups))
+		for name := range runtime.toolGroups {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			group := runtime.toolGroups[name]
+			list := buildMultiDiscoverTool()
+			list.Name = name + "_list"
+			list.Description = "List and describe only " + name + " API operations; supports filtering and pagination."
+			list.InputSchema = buildGroupDiscoverInputSchema()
+			call := buildMultiCallTool()
+			call.Name = name + "_execute"
+			call.Description = "Execute only " + name + " API operations, using existing server-side authentication. Mutations follow the original backend approval and dry-run rules."
+			call.InputSchema = buildGroupCallInputSchema()
+			srv.AddTool(list, buildScopedDiscoverHandler(runtime, group))
+			srv.AddTool(call, buildScopedCallHandler(runtime, group))
+		}
+		return
+	}
 	srv.AddTool(buildMultiDiscoverTool(), buildMultiDiscoverHandler(runtime))
 	srv.AddTool(buildMultiCallTool(), buildMultiCallHandler(runtime))
 }
@@ -254,8 +339,29 @@ func buildMultiCallInputSchema() *jsonschema.Schema {
 	})
 }
 
+func buildGroupDiscoverInputSchema() *jsonschema.Schema {
+	schema := buildMultiDiscoverInputSchema()
+	delete(schema.Properties, "app")
+	schema.Properties["native"] = mapToJSONSchema(map[string]any{
+		"type":        "boolean",
+		"description": "If true, list the provider's original API catalog, including paths that are discovery-only and not callable through the reviewed facade. Tailscale is already fully indexed in OpenAPI.",
+	})
+	return schema
+}
+
+func buildGroupCallInputSchema() *jsonschema.Schema {
+	schema := buildMultiCallInputSchema()
+	delete(schema.Properties, "app")
+	schema.Required = nil
+	return schema
+}
+
 func buildMultiDiscoverHandler(runtime *multiAppRuntime) mcp.ToolHandler {
-	return func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	return buildScopedDiscoverHandler(runtime, nil)
+}
+
+func buildScopedDiscoverHandler(runtime *multiAppRuntime, group *toolGroup) mcp.ToolHandler {
+	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args, err := decodeArguments(req)
 		if err != nil {
 			return errorResult("invalid_arguments", err.Error(), nil), nil
@@ -263,6 +369,9 @@ func buildMultiDiscoverHandler(runtime *multiAppRuntime) mcp.ToolHandler {
 		appName, err := optionalStringArg(args, "app")
 		if err != nil {
 			return errorResult("invalid_arguments", err.Error(), nil), nil
+		}
+		if group != nil {
+			appName = group.app
 		}
 		operation, err := multiOperationArg(args)
 		if err != nil {
@@ -305,9 +414,21 @@ func buildMultiDiscoverHandler(runtime *multiAppRuntime) mcp.ToolHandler {
 			refreshError = app.refreshCatalog(true)
 		}
 		catalog := app.snapshot()
+		if group != nil {
+			native, err := optionalBoolArg(args, "native")
+			if err != nil {
+				return errorResult("invalid_arguments", err.Error(), nil), nil
+			}
+			if native != nil && *native && group.name != "tailscale" {
+				if operation != "" {
+					return errorResult("invalid_arguments", "native catalog describes paths, not HNC operation IDs; omit operation", nil), nil
+				}
+				return app.listNativeCatalog(ctx, group, args)
+			}
+		}
 		if operation != "" {
 			entry, ok := catalog.byToolName[operation]
-			if !ok {
+			if !ok || !group.allows(entry.Endpoint.Path) {
 				return errorResult("unknown_operation", fmt.Sprintf("operation %q is not indexed for app %q", operation, appName), nil), nil
 			}
 			payload := describeEndpointPayload(entry, app.cfg)
@@ -321,6 +442,15 @@ func buildMultiDiscoverHandler(runtime *multiAppRuntime) mcp.ToolHandler {
 			return errorResult("invalid_arguments", err.Error(), nil), nil
 		}
 		filtered := filterEndpointEntries(catalog.entries, filter)
+		if group != nil {
+			scoped := make([]endpointEntry, 0, len(filtered))
+			for _, entry := range filtered {
+				if group.allows(entry.Endpoint.Path) {
+					scoped = append(scoped, entry)
+				}
+			}
+			filtered = scoped
+		}
 		start, err := decodeListCursor(filter.Cursor)
 		if err != nil {
 			return errorResult("invalid_cursor", err.Error(), nil), nil
@@ -359,13 +489,126 @@ func buildMultiDiscoverHandler(runtime *multiAppRuntime) mcp.ToolHandler {
 	}
 }
 
+// listNativeCatalog calls HNC's existing authenticated native catalog.
+// The catalog is authoritative discovery metadata; an unwrapped native path
+// must never be mislabeled executable.
+func (app *appRuntime) listNativeCatalog(ctx context.Context, group *toolGroup, args map[string]any) (*mcp.CallToolResult, error) {
+	providers := map[string]string{"agh": "adguard_home", "tplink": "router", "lucky": "lucky"}
+	provider, ok := providers[group.name]
+	if !ok {
+		return errorResult("unsupported_native_catalog", "this group already uses OpenAPI discovery", nil), nil
+	}
+	filter, err := parseEndpointListFilter(args)
+	if err != nil {
+		return errorResult("invalid_arguments", err.Error(), nil), nil
+	}
+	result, err := app.callRawPath(ctx, "/v1/native-endpoints", map[string]any{
+		"method": "GET", "query": map[string]any{"provider": provider},
+	})
+	if err != nil {
+		return result, err
+	}
+	if result.IsError {
+		return result, nil
+	}
+	envelope, ok := result.StructuredContent.(map[string]any)
+	if !ok {
+		return errorResult("invalid_catalog", "invalid native catalog envelope", nil), nil
+	}
+	body, ok := envelope["body"].(map[string]any)
+	if !ok {
+		return errorResult("invalid_catalog", "invalid native catalog body", nil), nil
+	}
+	rawEntries, ok := body["endpoints"].([]any)
+	if !ok {
+		return errorResult("invalid_catalog", "native catalog returned no entries", nil), nil
+	}
+	query := strings.ToLower(strings.TrimSpace(filter.Query))
+	items := make([]any, 0, len(rawEntries))
+	for _, raw := range rawEntries {
+		entry, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		path, ok := entry["path"].(string)
+		if !ok {
+			continue
+		}
+		if filter.PathPrefix != "" && !strings.HasPrefix(path, filter.PathPrefix) {
+			continue
+		}
+		if query != "" && !strings.Contains(strings.ToLower(path), query) {
+			continue
+		}
+		methods, _ := entry["methods"].([]any)
+		if filter.Method != "" {
+			found := false
+			for _, m := range methods {
+				if m == filter.Method {
+					found = true
+					break
+				}
+			}
+			if !found {
+				continue
+			}
+		}
+		facade, _ := entry["facade_rest"].([]any)
+		mode := "catalog_only"
+		if len(facade) > 0 {
+			mode = "facade"
+		}
+		items = append(items, map[string]any{
+			"path": path, "methods": methods, "verification": entry["verification"],
+			"facade_operations": facade, "execution": mode, "source_kind": entry["source_kind"],
+		})
+	}
+	start, err := decodeListCursor(filter.Cursor)
+	if err != nil {
+		return errorResult("invalid_cursor", err.Error(), nil), nil
+	}
+	if start < 0 || start > len(items) {
+		return errorResult("invalid_cursor", "cursor is out of range", nil), nil
+	}
+	end := start + filter.Limit
+	if end > len(items) {
+		end = len(items)
+	}
+	cursor := ""
+	if end < len(items) {
+		cursor = encodeListCursor(end)
+	}
+	version := ""
+	if providers, ok := body["providers"].(map[string]any); ok {
+		if meta, ok := providers[provider].(map[string]any); ok {
+			version, _ = meta["version"].(string)
+		}
+	}
+	return toolResult(map[string]any{
+		"provider": provider, "version": version, "items": items[start:end],
+		"total": len(items), "nextCursor": cursor, "source": "native_source_catalog",
+		"notice": "Catalog presence does not authorize native execution. Use facade_operations with the corresponding execute tool; catalog_only routes remain discovery-only.",
+	}, false), nil
+}
+
 func buildMultiCallHandler(runtime *multiAppRuntime) mcp.ToolHandler {
+	return buildScopedCallHandler(runtime, nil)
+}
+
+func buildScopedCallHandler(runtime *multiAppRuntime, group *toolGroup) mcp.ToolHandler {
 	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args, err := decodeArguments(req)
 		if err != nil {
 			return errorResult("invalid_arguments", err.Error(), nil), nil
 		}
-		appName, err := requiredStringArg(args, "app")
+		appName := ""
+		var errApp error
+		if group == nil {
+			appName, errApp = requiredStringArg(args, "app")
+		} else {
+			appName = group.app
+		}
+		err = errApp
 		if err != nil {
 			return errorResult("invalid_arguments", err.Error(), nil), nil
 		}
@@ -385,13 +628,16 @@ func buildMultiCallHandler(runtime *multiAppRuntime) mcp.ToolHandler {
 			if operation != "" {
 				return errorResult("invalid_arguments", "use either operation or method+request_path", nil), nil
 			}
+			if group != nil && !group.allows(path) {
+				return errorResult("out_of_scope", "request_path belongs to a different service", nil), nil
+			}
 			return app.callRawPath(ctx, path, args)
 		}
 		if operation == "" {
 			return errorResult("invalid_arguments", "operation or method+request_path is required", nil), nil
 		}
 		entry, ok := app.snapshot().byToolName[operation]
-		if !ok {
+		if !ok || !group.allows(entry.Endpoint.Path) {
 			return errorResult("unknown_operation", fmt.Sprintf("operation %q is not documented for app %q; use method+request_path to call a new/undocumented endpoint", operation, appName), nil), nil
 		}
 		return callEndpointArgs(ctx, entry.Endpoint, app.httpClient, app.authResolver, app.cfg, args)

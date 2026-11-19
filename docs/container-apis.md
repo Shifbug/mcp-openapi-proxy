@@ -16,6 +16,23 @@ start, require, or supervise a Docker MCP process. The existing
 - Do not expose Docker Engine management, shell, or host access through this
   MCP. Docker receives its own independently selected MCP upstream.
 
+## Optional provider-scoped tool groups (HNC)
+
+An MCP instance may opt into `tool_groups` in its `MCP_APPS_CONFIG`. A group
+maps one app to allowed URL prefixes and exact paths, and registers
+`<group>_list` / `<group>_execute`. Group execute rejects requests and
+indexed operations outside that group's declared path scope. Without
+`tool_groups` the existing two-tool contract remains unchanged.
+
+For the Homelab Network Control instance only, `agh_list(native=true)`,
+`tplink_list(native=true)`, and `lucky_list(native=true)` call the existing
+authenticated `/v1/native-endpoints` metadata API and show source-discovered
+paths, source version, and whether a reviewed facade mapping exists. Native
+catalog entries without a facade mapping remain **discovery-only**; listing one
+does not add an arbitrary native write path. The `tailscale_list` OpenAPI
+already covers the complete separately published Tailscale central API.
+This optional mode does not alter the Container APIs MCP runtime.
+
 ## API upgrade resilience — static by default
 
 **Use a version-controlled static API catalog at runtime. No background refresh
