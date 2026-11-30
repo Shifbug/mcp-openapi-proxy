@@ -14,12 +14,24 @@ import (
 
 func TestToolGroups_EightScopedToolsWithExistingAuth(t *testing.T) {
 	calls := 0
+	catalogCalls := 0
 	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls++
 		if r.Header.Get("Authorization") != "Bearer group-test-token" {
 			t.Errorf("missing existing bearer authentication")
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1/native-endpoints" {
+			catalogCalls++
+			if r.URL.Query().Get("provider") != "router" {
+				t.Errorf("wrong native provider: %s", r.URL.RawQuery)
+			}
+			_, _ = w.Write([]byte(`{"catalog_version":1,"endpoints":[
+				{"path":"/admin/status?form=all","methods":["READ"],"verification":"live","facade_rest":["GET /v1/router/status"],"router_evidence":{"http_methods":["POST"]}},
+				{"path":"/admin/%prefix%_network?form=mesh","methods":[],"verification":"source","router_evidence":{"resolved_path":"/admin/easymesh_network?form=mesh","operation_status":"unknown"}}
+			]}`))
+			return
+		}
+		calls++
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
 	defer remote.Close()
@@ -31,6 +43,7 @@ func TestToolGroups_EightScopedToolsWithExistingAuth(t *testing.T) {
 		`"/v1/lucky/status":{"get":{"operationId":"luckyStatus","responses":{"200":{"description":"ok"}}}},` +
 		`"/v1/tailscale/dns":{"get":{"operationId":"tailscaleDns","responses":{"200":{"description":"ok"}}}},` +
 		`"/v1/devices":{"get":{"operationId":"devices","responses":{"200":{"description":"ok"}}}},` +
+		`"/v1/native-endpoints":{"get":{"operationId":"catalog","responses":{"200":{"description":"ok"}}}},` +
 		`"/healthz":{"get":{"operationId":"health","responses":{"200":{"description":"ok"}}}}` +
 		`}}`
 	if err := os.WriteFile(filepath.Join(dir, "spec.json"), []byte(specBody), 0600); err != nil {
@@ -40,7 +53,7 @@ func TestToolGroups_EightScopedToolsWithExistingAuth(t *testing.T) {
 		"hnc": {Spec: "spec.json", BaseURL: remote.URL, AllowInsecureHTTP: true, Credentials: map[string]AppCredentialEnvRef{"HTTPBearer": {TokenEnv: "GROUP_TEST_TOKEN"}}},
 	}, ToolGroups: map[string]ToolGroupDefinition{
 		"agh":       {App: "hnc", PathPrefixes: []string{"/v1/adguard/"}, ExactPaths: []string{"/healthz"}},
-		"tplink":    {App: "hnc", PathPrefixes: []string{"/v1/router/"}, ExactPaths: []string{"/v1/devices", "/healthz"}},
+		"tplink":    {App: "hnc", PathPrefixes: []string{"/v1/router/"}, ExactPaths: []string{"/v1/devices", "/healthz", "/v1/native-endpoints"}, NativeByDefault: true},
 		"lucky":     {App: "hnc", PathPrefixes: []string{"/v1/lucky/"}},
 		"tailscale": {App: "hnc", PathPrefixes: []string{"/v1/tailscale/"}},
 	}}
@@ -62,7 +75,11 @@ func TestToolGroups_EightScopedToolsWithExistingAuth(t *testing.T) {
 	}
 	requireToolNamesContain(t, names, "agh_list", "agh_execute", "tplink_list", "tplink_execute", "lucky_list", "lucky_execute", "tailscale_list", "tailscale_execute")
 	for _, group := range []string{"agh", "tplink", "lucky", "tailscale"} {
-		r := envelopeFromResult(t, callToolViaSession(t, session, group+"_list", map[string]any{}))
+		args := map[string]any{}
+		if group == "tplink" {
+			args["native"] = false
+		}
+		r := envelopeFromResult(t, callToolViaSession(t, session, group+"_list", args))
 		for _, obj := range r["items"].([]any) {
 			ep := obj.(map[string]any)["path"].(string)
 			if !runtime.toolGroups[group].allows(ep) {
@@ -95,6 +112,31 @@ func TestToolGroups_EightScopedToolsWithExistingAuth(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(names, ","), "tailscale_list") {
 		t.Fatal("missing tailscale group")
+	}
+	if catalogCalls != 0 {
+		t.Fatal("facade lists should not fetch the native catalog")
+	}
+	first := envelopeFromResult(t, callToolViaSession(t, session, "tplink_list", map[string]any{"limit": 1}))
+	item := first["items"].([]any)[0].(map[string]any)
+	ids := item["indexed_facade_operations"].([]any)
+	if item["execution"] != "facade" || len(ids) != 1 || ids[0] != "hnc_get_v1_router_status" {
+		t.Fatal("missing executable facade mapping")
+	}
+	second := envelopeFromResult(t, callToolViaSession(t, session, "tplink_list", map[string]any{"limit": 1, "cursor": first["nextCursor"]}))
+	if second["items"].([]any)[0].(map[string]any)["execution"] != "catalog_only" {
+		t.Fatal("native-only path unexpectedly executable")
+	}
+	matched := envelopeFromResult(t, callToolViaSession(t, session, "tplink_list", map[string]any{"q": "easymesh_network", "method": "unknown"}))
+	if len(matched["items"].([]any)) != 1 {
+		t.Fatal("missing resolved-path or unknown-operation match")
+	}
+	describe := callToolViaSession(t, session, "tplink_list", map[string]any{"operation": "hnc_get_v1_router_status"})
+	if describe.IsError || catalogCalls != 3 {
+		t.Fatal("facade operation description should not fetch the native catalog")
+	}
+	denied := callToolViaSession(t, session, "tplink_execute", map[string]any{"method": "POST", "request_path": "/admin/easymesh_network?form=mesh"})
+	if !denied.IsError || calls != 1 {
+		t.Fatal("native path escaped the facade")
 	}
 }
 

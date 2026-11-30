@@ -25,6 +25,8 @@ const (
 	multiCallToolName     = "container_api_call"
 )
 
+var nativeCatalogProviders = map[string]string{"agh": "adguard_home", "tplink": "router", "lucky": "lucky"}
+
 // AppsConfig is the on-disk configuration for multi-app mode.
 type AppsConfig struct {
 	Apps       map[string]AppDefinition       `json:"apps"`
@@ -33,16 +35,18 @@ type AppsConfig struct {
 
 // ToolGroupDefinition binds two service-specific tools to a subset of one app.
 type ToolGroupDefinition struct {
-	App          string   `json:"app"`
-	PathPrefixes []string `json:"path_prefixes,omitempty"`
-	ExactPaths   []string `json:"exact_paths,omitempty"`
+	App             string   `json:"app"`
+	PathPrefixes    []string `json:"path_prefixes,omitempty"`
+	ExactPaths      []string `json:"exact_paths,omitempty"`
+	NativeByDefault bool     `json:"native_by_default,omitempty"`
 }
 
 type toolGroup struct {
-	name         string
-	app          string
-	pathPrefixes []string
-	exactPaths   map[string]bool
+	name            string
+	app             string
+	pathPrefixes    []string
+	exactPaths      map[string]bool
+	nativeByDefault bool
 }
 
 func (g *toolGroup) allows(path string) bool {
@@ -227,7 +231,10 @@ func loadMultiAppRuntime(configPath string, extraHeaders map[string]string, maxB
 		if len(def.PathPrefixes)+len(def.ExactPaths) == 0 {
 			return nil, fmt.Errorf("tool group %q requires at least one path selector", name)
 		}
-		g := &toolGroup{name: name, app: def.App, exactPaths: make(map[string]bool)}
+		if _, ok := nativeCatalogProviders[name]; def.NativeByDefault && !ok {
+			return nil, fmt.Errorf("tool group %q has no native catalog", name)
+		}
+		g := &toolGroup{name: name, app: def.App, exactPaths: make(map[string]bool), nativeByDefault: def.NativeByDefault}
 		for _, prefix := range def.PathPrefixes {
 			if err := validateRawPath(prefix); err != nil || !strings.HasSuffix(prefix, "/") {
 				return nil, fmt.Errorf("tool group %q: invalid path prefix %q", name, prefix)
@@ -266,6 +273,9 @@ func GenerateMultiAppTools(srv *mcp.Server, runtime *multiAppRuntime) {
 			list := buildMultiDiscoverTool()
 			list.Name = name + "_list"
 			list.Description = "List and describe only " + name + " API operations; supports filtering and pagination."
+			if group.nativeByDefault {
+				list.Description = "List the " + name + " native API catalog by default. Set native=false to list callable facade operations, or pass operation to describe one."
+			}
 			list.InputSchema = buildGroupDiscoverInputSchema()
 			call := buildMultiCallTool()
 			call.Name = name + "_execute"
@@ -344,7 +354,7 @@ func buildGroupDiscoverInputSchema() *jsonschema.Schema {
 	delete(schema.Properties, "app")
 	schema.Properties["native"] = mapToJSONSchema(map[string]any{
 		"type":        "boolean",
-		"description": "If true, list the provider's original API catalog, including paths that are discovery-only and not callable through the reviewed facade. Tailscale is already fully indexed in OpenAPI.",
+		"description": "True selects the provider source catalog. False selects indexed OpenAPI facade operations. Without this argument the tool uses its configured default.",
 	})
 	return schema
 }
@@ -419,7 +429,11 @@ func buildScopedDiscoverHandler(runtime *multiAppRuntime, group *toolGroup) mcp.
 			if err != nil {
 				return errorResult("invalid_arguments", err.Error(), nil), nil
 			}
-			if native != nil && *native && group.name != "tailscale" {
+			listNative := native != nil && *native
+			if native == nil && operation == "" {
+				listNative = group.nativeByDefault
+			}
+			if listNative && group.name != "tailscale" {
 				if operation != "" {
 					return errorResult("invalid_arguments", "native catalog describes paths, not HNC operation IDs; omit operation", nil), nil
 				}
@@ -493,8 +507,7 @@ func buildScopedDiscoverHandler(runtime *multiAppRuntime, group *toolGroup) mcp.
 // The catalog is authoritative discovery metadata; an unwrapped native path
 // must never be mislabeled executable.
 func (app *appRuntime) listNativeCatalog(ctx context.Context, group *toolGroup, args map[string]any) (*mcp.CallToolResult, error) {
-	providers := map[string]string{"agh": "adguard_home", "tplink": "router", "lucky": "lucky"}
-	provider, ok := providers[group.name]
+	provider, ok := nativeCatalogProviders[group.name]
 	if !ok {
 		return errorResult("unsupported_native_catalog", "this group already uses OpenAPI discovery", nil), nil
 	}
@@ -524,6 +537,12 @@ func (app *appRuntime) listNativeCatalog(ctx context.Context, group *toolGroup, 
 		return errorResult("invalid_catalog", "native catalog returned no entries", nil), nil
 	}
 	query := strings.ToLower(strings.TrimSpace(filter.Query))
+	indexed := make(map[string]string)
+	for _, entry := range app.snapshot().entries {
+		if group.allows(entry.Endpoint.Path) {
+			indexed[entry.Endpoint.Method+" "+entry.Endpoint.Path] = entry.ToolName
+		}
+	}
 	items := make([]any, 0, len(rawEntries))
 	for _, raw := range rawEntries {
 		entry, ok := raw.(map[string]any)
@@ -534,14 +553,16 @@ func (app *appRuntime) listNativeCatalog(ctx context.Context, group *toolGroup, 
 		if !ok {
 			continue
 		}
-		if filter.PathPrefix != "" && !strings.HasPrefix(path, filter.PathPrefix) {
+		evidence, _ := entry["router_evidence"].(map[string]any)
+		resolved, _ := evidence["resolved_path"].(string)
+		if filter.PathPrefix != "" && !strings.HasPrefix(path, filter.PathPrefix) && !strings.HasPrefix(resolved, filter.PathPrefix) {
 			continue
 		}
-		if query != "" && !strings.Contains(strings.ToLower(path), query) {
+		if query != "" && !strings.Contains(strings.ToLower(path), query) && !strings.Contains(strings.ToLower(resolved), query) {
 			continue
 		}
 		methods, _ := entry["methods"].([]any)
-		if filter.Method != "" {
+		if filter.Method != "" && !(filter.Method == "UNKNOWN" && len(methods) == 0) {
 			found := false
 			for _, m := range methods {
 				if m == filter.Method {
@@ -558,10 +579,23 @@ func (app *appRuntime) listNativeCatalog(ctx context.Context, group *toolGroup, 
 		if len(facade) > 0 {
 			mode = "facade"
 		}
-		items = append(items, map[string]any{
+		callable := make([]string, 0)
+		for _, mapping := range facade {
+			if route, ok := mapping.(string); ok && indexed[route] != "" {
+				callable = append(callable, indexed[route])
+			}
+		}
+		item := map[string]any{
 			"path": path, "methods": methods, "verification": entry["verification"],
 			"facade_operations": facade, "execution": mode, "source_kind": entry["source_kind"],
-		})
+			"indexed_facade_operations": callable,
+		}
+		for _, key := range []string{"router_evidence", "source_refs", "notes"} {
+			if value, ok := entry[key]; ok && value != nil {
+				item[key] = value
+			}
+		}
+		items = append(items, item)
 	}
 	start, err := decodeListCursor(filter.Cursor)
 	if err != nil {
@@ -587,7 +621,8 @@ func (app *appRuntime) listNativeCatalog(ctx context.Context, group *toolGroup, 
 	return toolResult(map[string]any{
 		"provider": provider, "version": version, "items": items[start:end],
 		"total": len(items), "nextCursor": cursor, "source": "native_source_catalog",
-		"notice": "Catalog presence does not authorize native execution. Use facade_operations with the corresponding execute tool; catalog_only routes remain discovery-only.",
+		"catalog_version": body["catalog_version"],
+		"notice":          "Catalog presence does not authorize native execution. Use indexed_facade_operations with the corresponding execute tool.",
 	}, false), nil
 }
 

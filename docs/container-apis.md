@@ -33,6 +33,13 @@ does not add an arbitrary native write path. The `tailscale_list` OpenAPI
 already covers the complete separately published Tailscale central API.
 This optional mode does not alter the Container APIs MCP runtime.
 
+HNC sets `native_by_default: true` on its TP-Link group. `tplink_list()`
+pages the source catalog. `tplink_list(native=false)` pages the indexed
+facade, and `tplink_list(operation=...)` still describes one facade operation.
+Catalog metadata includes reviewed facade mappings and the subset currently
+indexed in the loaded OpenAPI snapshot. The execute tool uses the existing
+scope and authentication.
+
 ## API upgrade resilience — static by default
 
 **Use a version-controlled static API catalog at runtime. No background refresh
